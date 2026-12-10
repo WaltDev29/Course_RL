@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(PROTO_DIR, "envs"))
 sys.path.insert(0, os.path.join(PROTO_DIR, "utils"))
 
 import matplotlib
+matplotlib.use("Agg")  # 서브프로세스 환경에서 GUI 백엔드 충돌 방지
 logging.getLogger("matplotlib").setLevel(logging.ERROR)
 logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
 import matplotlib.pyplot as plt
@@ -40,6 +41,57 @@ warnings.filterwarnings("ignore", category=UserWarning, message=".*Glyph 8722.*"
 
 def make_eval_env():
     return Monitor(PancakeFlipEnv(render_mode="rgb_array"))
+
+
+def _render_eval_chart(results: list, total_target_eps: int, model_name: str, out_png: str) -> None:
+    """테스트 진행 중 및 완료 시 에피소드별 보상/성공/스텝 수 차트를 원자적으로 갱신."""
+    if not results:
+        return
+    try:
+        from matplotlib.patches import Patch
+
+        n = len(results)
+        n_flipped = sum(1 for r in results if r["flipped"])
+        n_success = sum(1 for r in results if r["success"])
+        avg_reward = sum(r["reward"] for r in results) / n
+
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 7))
+        eps = [r["episode"] for r in results]
+        rews = [r["reward"] for r in results]
+        colors = ["tab:green" if r["success"] else ("tab:orange" if r["flipped"] else "tab:gray") for r in results]
+
+        ax1.bar(eps, rews, color=colors, alpha=0.85, edgecolor="black", linewidth=0.5)
+        ax1.set_xlim(0.5, max(total_target_eps, n) + 0.5)
+        ax1.set_ylabel("에피소드 총 보상")
+        status_str = f"진행 중 ({n}/{total_target_eps}회)" if n < total_target_eps else "평가 완료"
+        ax1.set_title(
+            f"모델 테스트 [{status_str}]: {model_name}\n"
+            f"(성공률: {n_success / n * 100:.1f}% | 뒤집기 달성률: {n_flipped / n * 100:.1f}% | 평균 보상: {avg_reward:.1f})"
+        )
+        ax1.grid(alpha=0.3, axis="y")
+        legend_elements = [
+            Patch(facecolor="tab:green", label=f"1초 유지 성공 ({n_success}회)"),
+            Patch(facecolor="tab:orange", label=f"뒤집기만 달성 ({n_flipped - n_success}회)"),
+            Patch(facecolor="tab:gray", label=f"실패/낙하 ({n - n_flipped}회)")
+        ]
+        ax1.legend(handles=legend_elements, loc="upper left", fontsize=9)
+
+        lens = [r["length"] for r in results]
+        ax2.plot(eps, lens, marker="o", color="tab:blue", label="에피소드 지속 스텝 수 (최대 400)")
+        ax2.set_xlim(0.5, max(total_target_eps, n) + 0.5)
+        ax2.set_xlabel("테스트 에피소드 번호")
+        ax2.set_ylabel("스텝 수 (1스텝=0.02초)")
+        ax2.grid(alpha=0.3)
+        ax2.legend(loc="upper left", fontsize=9)
+
+        fig.tight_layout()
+        # Windows 대시보드 동시 읽기 충돌(파일 락/깨진 PNG) 방지를 위해 임시 파일 후 원자 교체
+        tmp_path = out_png.replace(".png", "_tmp.png")
+        fig.savefig(tmp_path, format="png", dpi=110)
+        plt.close(fig)
+        os.replace(tmp_path, out_png)
+    except Exception as e:
+        print(f"[test_eval] 차트 렌더링 실패 ({out_png}): {type(e).__name__}: {e}")
 
 
 def run_evaluation(model_path: str, episodes: int = 20, session_dir: str = "",
@@ -76,6 +128,9 @@ def run_evaluation(model_path: str, episodes: int = 20, session_dir: str = "",
     results = []
     fps_target = 50.0  # 기본 환경 주파수 50Hz
     live_frame_path = os.path.join(session_dir, "live_frame.jpg")
+    chart_path = os.path.join(session_dir, "eval_chart.png")
+    m_name = os.path.basename(m_file)
+    stopped = False
 
     for ep in range(episodes):
         obs = venv.reset()
@@ -116,6 +171,7 @@ def run_evaluation(model_path: str, episodes: int = 20, session_dir: str = "",
             ctl = read_json(os.path.join(session_dir, "control.json"))
             if ctl.get("cmd") == "stop":
                 print("[test_eval] 사용자에 의해 테스트 중단")
+                stopped = True
                 break
             cur_speed = ctl.get("speed", sim_speed)
 
@@ -132,15 +188,22 @@ def run_evaluation(model_path: str, episodes: int = 20, session_dir: str = "",
                 target_episodes=episodes, steps=ep_len, fps=round(1.0 / max(time.time() - t0, 1e-6), 1),
                 speed=cur_speed, rolling_success=sum(r["success"] for r in results) / max(len(results), 1),
                 rolling_reward=sum(r["reward"] for r in results) / max(len(results), 1),
-                best_name=os.path.basename(m_file), updated=time.time()))
+                best_name=m_name, updated=time.time()))
 
             if done[0]:
                 break
+
+        if stopped:
+            # 중도 취소된 미완료 에피소드는 통계에 포함하지 않고 즉시 종료
+            break
 
         results.append(dict(episode=ep + 1, reward=round(ep_reward, 1), length=ep_len,
                             flipped=flipped, success=success, spill=spill))
         print(f"[test_eval] Ep {ep + 1}/{episodes} | Reward: {ep_reward:.1f} | "
               f"Flipped: {flipped} | Success: {success} | Spill: {spill or 'None'}")
+
+        # 매 에피소드 종료 즉시 대시보드 표시용 실시간 차트 갱신
+        _render_eval_chart(results, episodes, m_name, chart_path)
 
     # 결과 통계
     n = len(results)
@@ -160,37 +223,8 @@ def run_evaluation(model_path: str, episodes: int = 20, session_dir: str = "",
         w.writeheader()
         w.writerows(results)
 
-    # 결과 막대 차트 생성 및 저장
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 7))
-    eps = [r["episode"] for r in results]
-    rews = [r["reward"] for r in results]
-    colors = ["tab:green" if r["success"] else ("tab:orange" if r["flipped"] else "tab:gray") for r in results]
-
-    ax1.bar(eps, rews, color=colors, alpha=0.85, edgecolor="black", linewidth=0.5)
-    ax1.set_ylabel("에피소드 총 보상")
-    ax1.set_title(f"모델 테스트 결과: {os.path.basename(m_file)}\n"
-                  f"(성공률: {summary['success_rate']}% | 뒤집기 달성률: {summary['flip_rate']}% | 평균 보상: {summary['avg_reward']})")
-    ax1.grid(alpha=0.3, axis="y")
-    # 범례
-    from matplotlib.patches import Patch
-    legend_elements = [
-        Patch(facecolor="tab:green", label=f"2초 유지 성공 ({n_success}회)"),
-        Patch(facecolor="tab:orange", label=f"뒤집기만 달성 ({n_flipped - n_success}회)"),
-        Patch(facecolor="tab:gray", label=f"실패/낙하 ({n - n_flipped}회)")
-    ]
-    ax1.legend(handles=legend_elements, loc="upper left", fontsize=9)
-
-    lens = [r["length"] for r in results]
-    ax2.plot(eps, lens, marker="o", color="tab:blue", label="에피소드 지속 스텝 수 (최대 400)")
-    ax2.set_xlabel("테스트 에피소드 번호")
-    ax2.set_ylabel("스텝 수 (1스텝=0.02초)")
-    ax2.grid(alpha=0.3)
-    ax2.legend(loc="upper left", fontsize=9)
-
-    fig.tight_layout()
-    chart_path = os.path.join(session_dir, "eval_chart.png")
-    fig.savefig(chart_path, dpi=110)
-    plt.close(fig)
+    # 최종 결과 차트 저장 (중단된 경우 완료된 에피소드 수 기준으로 마무리)
+    _render_eval_chart(results, n, m_name, chart_path)
 
     # 모델 디렉토리에도 복사
     try:
@@ -198,10 +232,9 @@ def run_evaluation(model_path: str, episodes: int = 20, session_dir: str = "",
         if os.path.isdir(parent_dir):
             shutil.copyfile(chart_path, os.path.join(parent_dir, "eval_chart.png"))
             shutil.copyfile(csv_path, os.path.join(parent_dir, "eval_results.csv"))
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[test_eval] 모델 디렉토리 결과 복사 실패 ({parent_dir}): {e}")
 
-    m_name = os.path.basename(m_file)
     write_json_atomic(os.path.join(session_dir, "status.json"), dict(
         state="eval_finished", session_episodes=n, total_episodes=n, target_episodes=n,
         steps=0, fps=0, speed=sim_speed, rolling_success=summary["success_rate"] / 100.0,
@@ -212,7 +245,7 @@ def run_evaluation(model_path: str, episodes: int = 20, session_dir: str = "",
     print(f"테스트 모델: {m_name}")
     print(f"총 에피소드: {n}회")
     print(f"뒤집기 달성률: {summary['flip_rate']}%")
-    print(f"2초 안착 성공률: {summary['success_rate']}%")
+    print(f"1초 안착 성공률: {summary['success_rate']}%")
     print(f"평균 보상: {summary['avg_reward']}")
     print(f"결과 차트 저장: {chart_path}")
     print(f"============================================\n")

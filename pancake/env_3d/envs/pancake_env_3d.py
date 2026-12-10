@@ -37,6 +37,10 @@ class RewardConfig3D:
     pan_tilt_penalty: float = -0.5   # 뒤집기 전 팬 과도 기울임 감점 (옆으로 눕혀 비비기 방지)
     pan_tilt_thresh: float = 0.70    # 팬 수평 법선 Z성분 하한 (cos(45도) ≈ 0.707)
 
+    # 2-2) 공중 하강 재착지 유도 (Catching Guidance, 2D 통일)
+    alpha: float = 15.0              # 캐칭 거리 감쇠 계수
+    w_catch: float = 1.0             # 뒤집힌 후 공중 하강 안착 유도 가중치
+
     # 3) 3D 원형 안착 및 50스텝(1.0초) 안정 유지 (Hold & Settle)
     r_safe: float = 0.095            # 안정 안착 판정 반경 (프로토타입 팬 바닥 반경 10.1cm 중 9.5cm)
     hold_step: float = 0.4           # 유지 스텝 기본 보상
@@ -53,6 +57,7 @@ class RewardConfig3D:
     idle_timeout_steps: int = 150    # 3초(150스텝) 동안 띄우지 못하면 조기 종료
     w_posture: float = 0.0           # 자연스러운 탐색을 위해 기본 자세 구속 해제 (0.0)
     lambda_action: float = 0.002     # 과도한 관절 행동 억제 완화 (시원한 스윙 보장)
+    w_flat: float = 10.0             # [2D 통일] 소프트바디 평평도/구겨짐 방지 보상 (-w_flat * deform_curl)
 
     # 5) 이탈(Spill) 페널티
     spill_penalty: float = -20.0
@@ -109,6 +114,10 @@ class PancakeFlipEnv3D(gym.Env):
         # [Sim-to-Real] 머리 카메라 (Head RGB-D Camera) 바인딩
         self._cam_head_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, "head_camera")
         self._site_head_cam = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, "head_cam_site")
+
+        # [소프트바디 평평도] 외곽 8개 셀 바디 ID 캐싱
+        flap_body_names = ["cake_f", "cake_b", "cake_l", "cake_r", "cake_fl", "cake_fr", "cake_bl", "cake_br"]
+        self._cake_flap_bodies = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, n) for n in flap_body_names]
 
         # 충돌 판정용 지오메트리 세트 (팬 바닥 + 2단 외향 경사 림 40개 충돌체 + 룸 바닥)
         # [소프트바디 지원] cake_ 코어 및 8방향 탄성 플랩의 모든 geom을 자동 수집
@@ -231,13 +240,18 @@ class PancakeFlipEnv3D(gym.Env):
         # 9) 접촉 여부 (1D)
         is_contact = np.array([float(self._contact_with_pan())], dtype=np.float32)
 
+        # 10) [소프트바디 평평도] 중심 셀 대비 8방향 외곽 셀의 법선 방향 변위 평균 (deform_curl)
+        curls = [abs(np.dot(d.xpos[bid] - cake_pos, cake_up_vec)) for bid in self._cake_flap_bodies]
+        deform_curl = float(np.mean(curls)) if curls else 0.0
+
         return dict(
             q_arm=q_arm, dq_arm=dq_arm,
             rel_pan_pos=rel_pan_pos, rel_pan_vel=rel_pan_vel,
             pan_up_vec=pan_up_vec, pan_ang_vel=pan_ang_vel_f32,
             rel_cake_pos=rel_cake_pos, rel_cake_vel=rel_cake_vel,
             cake_up_vec=cake_up_vec, cake_ang_vel=cake_ang_vel_f32,
-            is_contact=is_contact
+            is_contact=is_contact,
+            deform_curl=deform_curl
         )
 
     def _obs(self, s: Dict[str, np.ndarray]) -> np.ndarray:
@@ -381,6 +395,12 @@ class PancakeFlipEnv3D(gym.Env):
         if newly_flipped:
             r += c.flip_bonus
 
+        # 2-2) [공중 캐칭 유도] 반전 후 공중에서 팬으로 하강하는 구간의 정렬 보상 (2D 프로토타입 통일)
+        # 공중에 뜬 케이크를 방치하지 않고 팬을 낙하 지점 바로 아래로 신속히 이동시키도록 유도
+        if self.flipped and not self.over_flipped and is_contact < 0.5:
+            rel_dist_sq = float(np.sum(s["rel_cake_pos"] ** 2))
+            r += c.w_catch * math.exp(-c.alpha * rel_dist_sq)
+
         # [치팅 방지 3] 3D 과도한 팽이 스핀 억제 페널티
         cake_omega_norm = float(np.linalg.norm(s["cake_ang_vel"]))
         if cake_omega_norm > c.max_safe_spin:
@@ -417,6 +437,10 @@ class PancakeFlipEnv3D(gym.Env):
         # 5) 급격한 관절 조작 억제
         r -= c.lambda_action * float(np.sum(action ** 2))
 
+        # 6) [2D 통일] 소프트바디 평평도/구겨짐 방지 보상 (R_flat = -w_flat * deform_curl)
+        deform_curl = float(s.get("deform_curl", 0.0))
+        r -= c.w_flat * deform_curl
+
         # [치팅 방지 5] 무작동 조기 종료
         if not self.flipped and self.steps >= c.idle_timeout_steps and self.max_z_reached < c.z_threshold:
             r += c.spill_penalty * 0.5
@@ -437,7 +461,7 @@ class PancakeFlipEnv3D(gym.Env):
             terminated = True
             info["success"] = True
 
-        info.update(flipped=self.flipped, hold_count=self.hold_count, dist_xy=dist_xy)
+        info.update(flipped=self.flipped, hold_count=self.hold_count, dist_xy=dist_xy, deform_curl=deform_curl)
         return r, terminated, info
 
     # ---------- 렌더링 ----------

@@ -53,12 +53,14 @@ class Dashboard(tk.Tk):
         self.proc = None
         self.session_dir = ""
         self.is_evaluating = False
+        self.session_is_eval = False  # 테스트 종료 후에도 최종 eval_chart.png 표시를 유지하기 위한 세션 타입 플래그
         self._sizes = (-1, -1)
         self.window = 50
         self._cmd = "run"
         self._tick_count = 0
         self._current_photo = None  # GC 방지용 레퍼런스
         self._last_frame_mtime = 0.0
+        self._last_eval_chart_mtime = 0.0
 
         self._build_ui()
         self._set_buttons("idle")
@@ -280,6 +282,8 @@ class Dashboard(tk.Tk):
         self.session_dir = os.path.join(RUNS_DIR, sid)
         os.makedirs(self.session_dir, exist_ok=True)
         self.is_evaluating = False
+        self.session_is_eval = False
+        self._last_eval_chart_mtime = 0.0
 
         n_envs = self.n_envs_var.get().strip() or "4"
         cmd = [sys.executable, os.path.join(PROTO_DIR, "training", "train_worker.py"), "--session", sid,
@@ -324,6 +328,15 @@ class Dashboard(tk.Tk):
         self.session_dir = os.path.join(RUNS_DIR, sid)
         os.makedirs(self.session_dir, exist_ok=True)
         self.is_evaluating = True
+        self.session_is_eval = True
+        self._last_eval_chart_mtime = 0.0
+        # 이전 세션 그래프 잔상을 제거하고 테스트 대기 안내 표시
+        self.fig.clear()
+        ax = self.fig.add_subplot(111)
+        ax.text(0.5, 0.5, "모델 테스트 진행 중...\n첫 번째 에피소드 완료 시 결과 그래프가 표시됩니다.",
+                ha="center", va="center", fontsize=11, color="#555555")
+        ax.axis("off")
+        self.canvas.draw_idle()
 
         cur_sp = self._current_speed()
         cmd = [sys.executable, os.path.join(PROTO_DIR, "training", "test_eval.py"),
@@ -338,6 +351,7 @@ class Dashboard(tk.Tk):
         except OSError as e:
             messagebox.showerror("시작 실패", f"테스터 실행 실패: {e}")
             self.is_evaluating = False
+            self.session_is_eval = False
             return
 
         self._sizes = (-1, -1)
@@ -440,22 +454,24 @@ class Dashboard(tk.Tk):
             self._set_buttons("paused" if st["state"] == "paused" else "running")
 
     def _update_plots(self) -> None:
-        if self.is_evaluating:
+        if self.is_evaluating or self.session_is_eval:
             chart_path = os.path.join(self.session_dir, "eval_chart.png")
             if os.path.exists(chart_path):
                 mtime = os.path.getmtime(chart_path)
-                if mtime != getattr(self, "_last_eval_chart_mtime", 0.0):
-                    self._last_eval_chart_mtime = mtime
+                if mtime != self._last_eval_chart_mtime:
                     try:
+                        # 파일 핸들을 즉시 닫아 Windows에서 test_eval.py의 os.replace 충돌 방지
+                        with Image.open(chart_path) as orig:
+                            img = orig.copy()
+                        self._last_eval_chart_mtime = mtime
                         self.fig.clear()
                         ax = self.fig.add_subplot(111)
-                        img = Image.open(chart_path)
                         ax.imshow(img)
                         ax.axis("off")
                         self.fig.tight_layout()
                         self.canvas.draw_idle()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        print(f"[dashboard] 평가 차트 로드 실패 ({chart_path}): {type(e).__name__}: {e}")
             return
 
         ep_path = os.path.join(self.session_dir, "episodes.csv")
